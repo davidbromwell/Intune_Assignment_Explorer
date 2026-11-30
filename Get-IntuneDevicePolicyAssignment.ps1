@@ -1,10 +1,15 @@
 <#
 Script Name: Start-IntuneAssignmentExplorer.ps1
-Version: 1.0.0
+Version: 1.0.5
 Author: David Bromwell
 Description: Windows desktop viewer for Intune assignment lookups and saved exports.
     Compares two assignment snapshots, shows every collected path for a resource,
-    and copies an investigation summary on request. The collector remains separate.
+    and copies an investigation summary on request. Live report progress measures
+    eight workflow stages, using resource-type counts during assignment processing.
+    Report grids are prepared on a background runspace and reused within a run.
+    Each lookup uses the User, Group, or Device type selected in the window.
+    Live completion displays the export folder and actual filenames. Export
+    saves the displayed grid as CSV or bundles the original run files as ZIP.
 Required Modules: Windows PowerShell 5.1 built-in modules. Live searches also
     require Microsoft.Graph.Authentication, installed for CurrentUser if missing.
 Log Location: C:\ACR\Logs\Start-IntuneAssignmentExplorer_Log.txt
@@ -20,10 +25,11 @@ Log Location: C:\ACR\Logs\Start-IntuneAssignmentExplorer_Log.txt
     Start with a synthetic current run and baseline held in memory.
 .PARAMETER SelfTest
     Validate the Windows UI and the three investigation actions using synthetic
-    records. Exit without showing the main window, signing in, or copying data.
+    records. Includes a temporary CSV and ZIP round trip unless -DryRun is set.
+    Exit without showing the main window, signing in, or copying to the clipboard.
 .PARAMETER DryRun
     Allow offline viewing and comparison. Disable live collection, dependency
-    installation, and clipboard writes. The diagnostic log is still written.
+    installation, manual export writes, and clipboard writes. The diagnostic log is still written.
 .EXAMPLE
     .\Start-IntuneAssignmentExplorer.ps1 -Demo
 .EXAMPLE
@@ -61,9 +67,17 @@ $script:State = @{
     Loading = $false
     Worker = $null
     Pending = $null
+    Progress = $null
     Space = $null
     Table = $null
     ReportName = ''
+    ViewCache = @{}
+    ViewJob = $null
+    ViewSpace = $null
+    WantedView = $null
+    BindingGrid = $false
+    OpeningLiveReport = $false
+    ExportJob = $null
 }
 $script:ReportFiles = [ordered]@{
     Assignments = 'IntuneAssignments'
@@ -376,18 +390,66 @@ function Read-HtmlSectionRows {
     }
 }
 
-function Get-ViewRows {
-    param([string]$Name)
-    $run = $script:State.Run
-    if ($Name -eq 'Assignment paths') { return $script:State.PathRows }
-    if ($Name -eq 'Baseline comparison') { return $script:State.CompareRows }
-    if ($run.Cache.ContainsKey($Name)) { return $run.Cache[$Name] }
-    if ($run.Files.ContainsKey($Name)) {
-        $run.Cache[$Name] = @(Import-Csv -LiteralPath $run.Files[$Name] -Encoding UTF8)
-    } elseif ($run.HtmlSections.ContainsKey($Name)) {
-        $run.Cache[$Name] = @(Read-HtmlSectionRows $run.HtmlSections[$Name])
-    } else { throw 'This report is unavailable in the selected run.' }
-    return $run.Cache[$Name]
+function New-ReportViewModel {
+    param(
+        [string]$Name, [object[]]$Records, [string[]]$AssignmentColumns,
+        [string]$CsvPath, [string]$HtmlPath, [string]$SectionHtml, [string]$Query
+    )
+    $ErrorActionPreference = 'Stop'
+    if ($HtmlPath) {
+        $sections = @{}
+        foreach ($section in (Get-HtmlSections $HtmlPath)) {
+            $sections['HTML | '+$section.Title] = $section.Body
+        }
+        if (-not $sections.Count) { throw 'No supported report sections were found in the HTML export.' }
+        return [pscustomobject]@{ Sections = $sections }
+    }
+    if ($CsvPath) {
+        $Records = @(Import-Csv -LiteralPath $CsvPath -Encoding UTF8 -ErrorAction Stop)
+    } elseif ($SectionHtml) {
+        $Records = @(Read-HtmlSectionRows $SectionHtml)
+    }
+    if ($null -eq $Records) { $Records = @() }
+
+    $allFields = @()
+    if ($Records.Count) { $allFields = @($Records[0].PSObject.Properties.Name) }
+    $columns = $allFields
+    if ($Name -in @('Assignments','Assignment paths')) {
+        $columns = @($AssignmentColumns | Where-Object { $_ -in $allFields })
+    }
+    $table = [Data.DataTable]::new()
+    $indexName = '__ExplorerRow'
+    while ($indexName -in $allFields) { $indexName += '_' }
+    [void]$table.Columns.Add($indexName,[int])
+    foreach ($field in $columns) { [void]$table.Columns.Add($field,[string]) }
+    $table.BeginLoadData()
+    try {
+        for ($i = 0; $i -lt $Records.Count; $i++) {
+            $properties = $Records[$i].PSObject.Properties
+            if ($Query) {
+                $found = $false
+                foreach ($property in $properties) {
+                    if (([string]$property.Value).IndexOf($Query,[StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                        $found = $true
+                        break
+                    }
+                }
+                if (-not $found) { continue }
+            }
+            $values = [object[]]::new($columns.Count + 1)
+            $values[0] = $i
+            for ($c = 0; $c -lt $columns.Count; $c++) {
+                $values[$c + 1] = [string]$properties[$columns[$c]].Value
+            }
+            [void]$table.Rows.Add($values)
+        }
+    } finally { $table.EndLoadData() }
+
+    # Build the index before the dispatcher binds the view. From here the
+    # worker only reads the source records, never a table owned by WPF.
+    return [pscustomobject]@{
+        Records = $Records; Table = $table; View = $table.DefaultView; IndexColumn = $indexName
+    }
 }
 
 function Get-PickedRow {
@@ -397,6 +459,7 @@ function Get-PickedRow {
 }
 
 function Show-Selection {
+    if ($script:State.BindingGrid) { return }
     $r = Get-PickedRow
     $script:UI.Details.Text = ''
     $isAssignment = $null -ne $r -and $script:State.ReportName -in @('Assignments','Assignment paths')
@@ -412,58 +475,171 @@ function Show-Selection {
     }
 }
 
-function Show-Grid {
-    if ($script:State.Loading -or -not $script:State.Run -or -not $script:UI.Views.SelectedItem) { return }
-    $name = [string]$script:UI.Views.SelectedItem
-    $records = @(Get-ViewRows $name)
-    $allFields = @()
-    if ($records.Count) { $allFields = @($records[0].PSObject.Properties.Name) }
-    $columns = $allFields
-    if ($name -in @('Assignments','Assignment paths')) {
-        $columns = @($script:AssignmentColumns | Where-Object { $_ -in $allFields })
-    }
-    $table = [Data.DataTable]::new()
-    $indexName = '__ExplorerRow'
-    while ($indexName -in $allFields) { $indexName += '_' }
-    [void]$table.Columns.Add($indexName,[int])
-    foreach ($field in $columns) { [void]$table.Columns.Add($field,[string]) }
-    $query = $script:UI.Filter.Text.Trim()
-    $table.BeginLoadData()
-    for ($i=0; $i -lt $records.Count; $i++) {
-        $record = $records[$i]
-        if ($query) {
-            $found = $false
-            foreach ($p in $record.PSObject.Properties) {
-                if (([string]$p.Value).IndexOf($query,[StringComparison]::OrdinalIgnoreCase) -ge 0) { $found=$true; break }
-            }
-            if (-not $found) { continue }
+function Set-ReportView {
+    param([string]$Name,$Model)
+    if ($Name -eq 'HTML report') {
+        $script:State.Run.HtmlSections = $Model.Sections
+        $names = @($Model.Sections.Keys | Sort-Object)
+        foreach ($section in $names) {
+            if (-not $script:UI.Views.Items.Contains($section)) { [void]$script:UI.Views.Items.Add($section) }
         }
-        $dr = $table.NewRow()
-        $dr[$indexName] = $i
-        foreach ($field in $columns) { $dr[$field] = Get-Field $record $field }
-        $table.Rows.Add($dr)
+        Select-View $names[0]
+        return
     }
-    $table.EndLoadData()
-    $script:UI.Grid.ItemsSource = $null
-    $script:State.Table = $table
-    $script:State.VisibleSource = $records
-    $script:State.IndexColumn = $indexName
-    $script:State.ReportName = $name
-    $script:UI.Grid.ItemsSource = $table.DefaultView
-    $script:UI.Heading.Text = $name
-    $script:UI.Count.Text = '{0} of {1} rows' -f $table.Rows.Count,$records.Count
-    $script:UI.Context.Text = $script:State.Run.Coverage
-    if ($name -eq 'Baseline comparison' -and $script:State.Baseline) {
+    $script:State.BindingGrid = $true
+    try {
+        $script:State.Table = $Model.Table
+        $script:State.VisibleSource = $Model.Records
+        $script:State.IndexColumn = $Model.IndexColumn
+        $script:State.ReportName = $Name
+        $script:UI.Grid.ItemsSource = $Model.View
+        if ($Model.View.Count) { $script:UI.Grid.SelectedIndex = 0 }
+    } finally { $script:State.BindingGrid = $false }
+    $script:UI.Heading.Text = $Name
+    $script:UI.Count.Text = '{0} of {1} rows' -f $Model.View.Count,$Model.Records.Count
+    $run = $script:State.Run
+    $script:UI.Context.Text = $run.Coverage
+    if ($Name -eq 'Baseline comparison' -and $script:State.Baseline) {
         $b = $script:State.Baseline
-        $script:UI.Context.Text = 'Baseline: {0} {1} | {2} | {3}   Current: {4}' -f $b.Kind,$b.Name,$b.Stamp,$b.Coverage,$script:State.Run.Coverage
-        if ($b.Warnings.Count -or $script:State.Run.Warnings.Count) {
+        $script:UI.Context.Text = 'Baseline: {0} {1} | {2} | {3}   Current: {4}' -f $b.Kind,$b.Name,$b.Stamp,$b.Coverage,$run.Coverage
+        if ($b.Warnings.Count -or $run.Warnings.Count) {
             $script:UI.Context.Text += ' Missing rows can reflect incomplete collection.'
         }
-        if (-not $records.Count) { $script:UI.Count.Text = 'No differences in the compared fields.' }
+        if (-not $Model.Records.Count) { $script:UI.Count.Text = 'No differences in the compared fields.' }
     }
-    if ($name -eq 'Assignment paths' -and $records.Count) { $script:UI.Heading.Text = 'Assignment paths | '+$records[0].ResourceName }
-    if ($table.Rows.Count) { $script:UI.Grid.SelectedIndex=0 }
+    if ($Name -eq 'Assignment paths' -and $Model.Records.Count) {
+        $script:UI.Heading.Text = 'Assignment paths | '+$Model.Records[0].ResourceName
+    }
     Show-Selection
+    if ($script:State.OpeningLiveReport) {
+        $caption = 'Report ready'
+        if ($run.Warnings.Count) { $caption = 'Report ready with collection warnings. Review endpoint status.' }
+        Show-LookupProgress 100 $caption
+        $script:State.OpeningLiveReport = $false
+    }
+}
+
+function Start-ReportViewLoad {
+    param($Request)
+    if (-not $script:State.ViewSpace) {
+        $initial = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+        foreach ($helper in @('New-ReportViewModel','Get-HtmlSections','Read-HtmlSectionRows')) {
+            $definition = (Get-Command $helper -CommandType Function).Definition
+            $initial.Commands.Add([Management.Automation.Runspaces.SessionStateFunctionEntry]::new($helper,$definition))
+        }
+        $space = [RunspaceFactory]::CreateRunspace($initial)
+        try { $space.Open() } catch { $space.Dispose(); throw }
+        $script:State.ViewSpace = $space
+    }
+    $name = $Request.Name
+    $entry = $Request.Entry
+    $run = $script:State.Run
+    $argsForView = @{ Name = $name; AssignmentColumns = $script:AssignmentColumns }
+    $query = ''
+    if ($null -ne $entry.Base) {
+        $query = $Request.Query
+        $argsForView.Records = $entry.Base.Records
+        $argsForView.Query = $query
+    } elseif ($name -eq 'HTML report') {
+        $argsForView.HtmlPath = $run.Html
+    } elseif ($name -eq 'Assignment paths') {
+        $argsForView.Records = $script:State.PathRows
+    } elseif ($name -eq 'Baseline comparison') {
+        $argsForView.Records = $script:State.CompareRows
+    } elseif ($run.Cache.ContainsKey($name)) {
+        $argsForView.Records = $run.Cache[$name]
+    } elseif ($run.Files.ContainsKey($name)) {
+        $argsForView.CsvPath = $run.Files[$name]
+    } elseif ($run.HtmlSections.ContainsKey($name)) {
+        $argsForView.SectionHtml = $run.HtmlSections[$name]
+    } else { throw 'This report is unavailable in the selected run.' }
+
+    $pipeline = [PowerShell]::Create()
+    try {
+        $pipeline.Runspace = $script:State.ViewSpace
+        [void]$pipeline.AddCommand('New-ReportViewModel').AddParameters($argsForView)
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $pending = $pipeline.BeginInvoke()
+        $script:State.ViewJob = [pscustomobject]@{
+            Name = $name; Entry = $entry; Query = $query; Pipeline = $pipeline; Pending = $pending; Clock = $clock
+        }
+        $script:ViewTimer.Start()
+    } catch { $pipeline.Dispose(); throw }
+}
+
+function Complete-ReportViewLoad {
+    $job = $script:State.ViewJob
+    if ($null -eq $job -or -not $job.Pending.IsCompleted) { return }
+    $script:ViewTimer.Stop()
+    $script:State.ViewJob = $null
+    $wanted = $script:State.WantedView
+    $err = $null
+    try {
+        $output = @($job.Pipeline.EndInvoke($job.Pending))
+        if ($output.Count -ne 1) { throw 'The report reader returned an unexpected result.' }
+        $model = $output[0]
+        if (-not $job.Query) { $job.Entry.Base = $model }
+        $label = $job.Name
+        if ($label.StartsWith('HTML | ')) { $label = 'HTML section' }
+        Write-Log VERBOSE ('Prepared {0} in {1} ms.' -f $label,$job.Clock.ElapsedMilliseconds)
+    } catch { $err = $_ } finally { $job.Pipeline.Dispose() }
+
+    # Only the latest request may update the visible grid. Entries also have
+    # distinct identities when switching runs, paths, or comparison baselines.
+    if ($null -eq $wanted) { return }
+    $sameEntry = [object]::ReferenceEquals($wanted.Entry,$job.Entry)
+    if ($sameEntry -and ($wanted.Query -ceq $job.Query -or ($err -and -not $job.Query))) {
+        $script:State.WantedView = $null
+        if ($err) {
+            $script:UI.Count.Text = 'Could not load the report. Select Filter to retry.'
+            if ($script:State.OpeningLiveReport) {
+                $script:State.OpeningLiveReport = $false
+                Show-LookupProgress 87 'The exports were created, but the report view could not be opened.' -Failed
+            }
+            throw $err
+        }
+        Set-ReportView $job.Name $model
+        return
+    }
+    # Use the submitted query even if the user is typing another filter.
+    Show-Grid -RequestedQuery $wanted.Query
+}
+
+function Show-Grid {
+    param([string]$RequestedQuery = $script:UI.Filter.Text.Trim())
+    if ($script:State.Loading -or -not $script:State.Run -or -not $script:UI.Views.SelectedItem) { return }
+    $name = [string]$script:UI.Views.SelectedItem
+    $query = $RequestedQuery
+    if ($name -eq 'HTML report') { $query = '' }
+    if (-not $script:State.ViewCache.ContainsKey($name)) {
+        $script:State.ViewCache[$name] = @{ Base = $null }
+    }
+    $entry = $script:State.ViewCache[$name]
+    if (-not $query -and $null -ne $entry.Base) {
+        $script:State.WantedView = $null
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        Set-ReportView $name $entry.Base
+        if ($name -ne 'HTML report') {
+            $label = $name
+            if ($label.StartsWith('HTML | ')) { $label = 'HTML section' }
+            Write-Log VERBOSE ('Reused {0} grid with {1} rows. Binding took {2} ms.' -f $label,$entry.Base.View.Count,$clock.ElapsedMilliseconds)
+        }
+        return
+    }
+    $request = [pscustomobject]@{ Name = $name; Entry = $entry; Query = $query }
+    $script:State.WantedView = $request
+    $script:State.Table = $null
+    $script:State.VisibleSource = $null
+    $script:State.ReportName = ''
+    $script:UI.Grid.ItemsSource = $null
+    $script:UI.Details.Clear()
+    $script:UI.Copy.IsEnabled = $false
+    $script:UI.Paths.IsEnabled = $false
+    $script:UI.Context.Text = $script:State.Run.Coverage
+    $script:UI.Heading.Text = $name
+    $script:UI.Count.Text = 'Loading report...'
+    if ($query) { $script:UI.Count.Text = 'Filtering rows...' }
+    if (-not $script:State.ViewJob) { Start-ReportViewLoad $request }
 }
 
 function Select-View {
@@ -478,7 +654,10 @@ function Select-View {
 }
 
 function Show-Run {
-    param($Run)
+    param($Run,[switch]$Live)
+    $script:State.WantedView = $null
+    $script:State.ViewCache = @{}
+    $script:State.OpeningLiveReport = [bool]$Live
     $script:State.Run=$Run
     $script:State.Baseline=$null
     $script:State.PathRows=@()
@@ -495,9 +674,216 @@ function Show-Run {
         if ($Run.Demo) { $script:UI.Stamp.Text+=' | Sample data' }
         $script:UI.Compare.IsEnabled=$true
     } finally { $script:State.Loading=$false }
+    Set-ExportAvailability
     Select-View 'Assignments'
     Write-Log INFO ('Opened run with {0} assignment rows.' -f $Run.Rows.Count)
     if ($Run.Warnings.Count) { Write-Log WARNING $Run.Coverage }
+}
+
+function Get-RunExportFiles {
+    param($Run)
+    foreach ($key in $script:ReportFiles.Keys) {
+        if ($Run.Files.ContainsKey($key)) { [string]$Run.Files[$key] }
+    }
+    if ($Run.Html) { [string]$Run.Html }
+}
+
+function Show-RunReceipt {
+    param($Run)
+    $names = @(foreach ($path in (Get-RunExportFiles $Run)) {
+        if ([IO.File]::Exists($path)) { [IO.Path]::GetFileName($path) }
+    })
+    $folder = [IO.Path]::GetDirectoryName($Run.File)
+    $dialog = [Windows.Window]::new()
+    $dialog.Owner = $script:Window
+    $dialog.Title = 'Assignment Explorer | Lookup complete'
+    $dialog.WindowStartupLocation = 'CenterOwner'
+    $dialog.Width = 760
+    $dialog.Height = 425
+    $dialog.MinWidth = 380
+    $dialog.MinHeight = 250
+    $panel = [Windows.Controls.DockPanel]::new()
+    $panel.Margin = 16
+    $heading = [Windows.Controls.TextBlock]::new()
+    $heading.FontSize = 18
+    $heading.Text = 'Lookup complete. Report files exported: {0}.' -f $names.Count
+    [Windows.Controls.DockPanel]::SetDock($heading,'Top')
+    [void]$panel.Children.Add($heading)
+    $ok = [Windows.Controls.Button]::new()
+    $ok.Content = 'OK'
+    $ok.Width = 82
+    $ok.Margin = '0,8,0,0'
+    $ok.HorizontalAlignment = 'Right'
+    $ok.IsDefault = $true
+    $ok.IsCancel = $true
+    $ok.Add_Click({ $dialog.DialogResult = $true })
+    [Windows.Controls.DockPanel]::SetDock($ok,'Bottom')
+    [void]$panel.Children.Add($ok)
+    $details = [Windows.Controls.TextBox]::new()
+    $details.IsReadOnly = $true
+    $details.Margin = '0,10,0,0'
+    $details.Padding = 8
+    $details.VerticalScrollBarVisibility = 'Auto'
+    $details.TextWrapping = 'Wrap'
+    $lines = @("Target: $($Run.Kind) | $($Run.Name)",$Run.Coverage,'','Export folder',$folder,'','Exported files') + $names
+    $details.Text = $lines -join [Environment]::NewLine
+    [void]$panel.Children.Add($details)
+    $dialog.Content = $panel
+    [void]$dialog.ShowDialog()
+}
+
+function Write-ExportContent {
+    param($Plan,[IO.Stream]$Stream)
+    if ($Plan.Format -eq 'Zip') {
+        $archive = [IO.Compression.ZipArchive]::new($Stream,[IO.Compression.ZipArchiveMode]::Create,$true)
+        try {
+            foreach ($sourcePath in $Plan.Files) {
+                $source = [IO.File]::OpenRead($sourcePath)
+                try {
+                    $entry = $archive.CreateEntry([IO.Path]::GetFileName($sourcePath),[IO.Compression.CompressionLevel]::Fastest)
+                    $target = $entry.Open()
+                    try { $source.CopyTo($target) } finally { $target.Dispose() }
+                } finally { $source.Dispose() }
+            }
+        } finally { $archive.Dispose() }
+        return
+    }
+
+    # The prepared table contains the applied filter. Give the export its own
+    # view of the immutable rows so navigation and sorting can continue.
+    $view = [Data.DataView]::new($Plan.Table,'',$Plan.Sort,[Data.DataViewRowState]::CurrentRows)
+    try {
+        $writer = [IO.StreamWriter]::new($Stream,[Text.UTF8Encoding]::new($true),65536,$true)
+        try {
+            $values = [string[]]::new($Plan.Columns.Count)
+            for ($i = 0; $i -lt $values.Length; $i++) {
+                $values[$i] = '"' + $Plan.Columns[$i].Replace('"','""') + '"'
+            }
+            $writer.WriteLine([string]::Join(',',$values))
+            foreach ($row in $view) {
+                for ($i = 0; $i -lt $values.Length; $i++) {
+                    $value = [string]$row.Row[$Plan.Columns[$i]]
+                    $values[$i] = '"' + $value.Replace('"','""') + '"'
+                }
+                $writer.WriteLine([string]::Join(',',$values))
+            }
+        } finally { $writer.Dispose() }
+    } finally { $view.Dispose() }
+}
+
+function Save-ReportExport {
+    param($Plan)
+    $ErrorActionPreference = 'Stop'
+    $path = $Plan.Path
+    Assert-SafeWritePath $path
+    $dir = [IO.Path]::GetDirectoryName($path)
+    if (-not [IO.Directory]::Exists($dir)) { throw 'The export destination folder is unavailable.' }
+    if ($Plan.Files -contains $path) { throw 'Choose a filename different from the original run exports.' }
+    $temporary = [IO.Path]::Combine($dir,('.intune-export-' + [guid]::NewGuid().ToString('N') + '.tmp'))
+    $stream = [IO.File]::Open($temporary,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    try {
+        try { Write-ExportContent $Plan $stream } finally { $stream.Dispose() }
+        Assert-SafeWritePath $path
+        if ($null -ne $Plan.OriginalWriteTime) {
+            $existing = [IO.FileInfo]::new($path)
+            if (-not $existing.Exists -or $existing.Length -ne $Plan.OriginalLength -or $existing.LastWriteTimeUtc -ne $Plan.OriginalWriteTime) {
+                throw 'The destination changed after selection. Choose the destination again.'
+            }
+            [IO.File]::Replace($temporary,$path,[System.Management.Automation.Language.NullString]::Value)
+        } else {
+            [IO.File]::Move($temporary,$path)
+        }
+    } finally {
+        # The only cleanup target is the unique staging file created above.
+        if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
+    }
+    return $path
+}
+
+function Set-ExportAvailability {
+    $script:UI.Export.IsEnabled = $null -ne $script:State.Run -and -not $DryRun -and
+        -not $script:State.Busy -and $null -eq $script:State.ExportJob
+}
+
+function Start-ManualExport {
+    param([ValidateSet('Csv','Zip')][string]$Format)
+    $run = $script:State.Run
+    if (-not $run -or $DryRun -or $script:State.Busy -or $script:State.ExportJob) { return }
+    $plan = @{
+        Format = $Format; Files = @(Get-RunExportFiles $run); Columns = @()
+        Table = $null; Sort = ''; Path = ''; OriginalWriteTime = $null; OriginalLength = 0
+    }
+    $dialog = [Microsoft.Win32.SaveFileDialog]::new()
+    $dialog.AddExtension = $true
+    $dialog.CheckPathExists = $true
+    $dialog.OverwritePrompt = $false
+    $suffix = 'Reports'
+    if ($Format -eq 'Csv') {
+        if (-not $script:State.Table) { throw 'Select a report and wait for its rows to load.' }
+        $plan.Table = $script:State.Table
+        $plan.Sort = $plan.Table.DefaultView.Sort
+        $plan.Columns = @(foreach ($column in @($script:UI.Grid.Columns | Sort-Object DisplayIndex)) {
+            $field = [string]$column.Header
+            if ($column.Visibility -eq 'Visible' -and $field -ne $script:State.IndexColumn -and $plan.Table.Columns.Contains($field)) { $field }
+        })
+        if (-not $plan.Columns.Count) { throw 'The selected report has no columns to export.' }
+        $dialog.Title = 'Export current report view'
+        $dialog.Filter = 'CSV report (*.csv)|*.csv'
+        $suffix = $script:State.ReportName
+    } else {
+        if (-not $plan.Files.Count) { throw 'Open a saved run or complete a live lookup to export the original files.' }
+        $dialog.Title = 'Export all original run files'
+        $dialog.Filter = 'ZIP archive (*.zip)|*.zip'
+    }
+    $extension = '.' + $Format.ToLowerInvariant()
+    $dialog.DefaultExt = $extension
+    $stem = '{0}_{1}_{2}' -f $run.Kind,$run.Name,$suffix
+    foreach ($invalid in [IO.Path]::GetInvalidFileNameChars()) { $stem = $stem.Replace([char]$invalid,[char]'_') }
+    if ($stem.Length -gt 120) { $stem = $stem.Substring(0,120) }
+    $dialog.FileName = $stem + '_' + $run.Stamp + $extension
+    if ($run.File) { $dialog.InitialDirectory = [IO.Path]::GetDirectoryName($run.File) }
+    if ($dialog.ShowDialog($script:Window) -ne $true) { return }
+    $plan.Path = [IO.Path]::GetFullPath($dialog.FileName)
+    if ([IO.Path]::GetExtension($plan.Path) -ne $extension) { throw "Choose a filename ending in $extension." }
+    if ($plan.Files -contains $plan.Path) { throw 'Choose a different filename to preserve the original run export.' }
+    Assert-SafeWritePath $plan.Path
+    $existing = [IO.FileInfo]::new($plan.Path)
+    if ($existing.Exists) {
+        $plan.OriginalWriteTime = $existing.LastWriteTimeUtc
+        $plan.OriginalLength = $existing.Length
+        if ([Windows.MessageBox]::Show($script:Window,"Replace the existing file?`r`n$($plan.Path)",'Export reports','YesNo','Question') -ne 'Yes') { return }
+    }
+    $pipeline = [PowerShell]::Create()
+    try {
+        $definitions = foreach ($helper in @('Assert-SafeWritePath','Write-ExportContent','Save-ReportExport')) {
+            $definition = (Get-Command $helper -CommandType Function).Definition
+            "function $helper {$definition}"
+        }
+        $workerBody = (@('param($Plan)') + $definitions + 'Save-ReportExport $Plan') -join [Environment]::NewLine
+        [void]$pipeline.AddScript($workerBody).AddArgument($plan)
+        $pending = $pipeline.BeginInvoke()
+        $script:State.ExportJob = [pscustomobject]@{ Pipeline = $pipeline; Pending = $pending; Format = $Format }
+    } catch { $pipeline.Dispose(); throw }
+    Set-ExportAvailability
+    $script:UI.Status.Text = 'Writing the selected export...'
+    Write-Log INFO ("Started {0} report export." -f $Format)
+    $script:ExportTimer.Start()
+}
+
+function Complete-ManualExport {
+    $job = $script:State.ExportJob
+    if (-not $job -or -not $job.Pending.IsCompleted) { return }
+    $script:ExportTimer.Stop()
+    try {
+        $paths = @($job.Pipeline.EndInvoke($job.Pending))
+        if ($paths.Count -ne 1 -or -not [IO.File]::Exists([string]$paths[0])) { throw 'The export did not return a saved file.' }
+        $script:UI.Status.Text = 'Export saved: ' + [string]$paths[0]
+        Write-Log SUCCESS ("Finished {0} report export." -f $job.Format)
+    } finally {
+        $script:State.ExportJob = $null
+        $job.Pipeline.Dispose()
+        Set-ExportAvailability
+    }
 }
 
 function Choose-Csv {
@@ -531,6 +917,7 @@ function Show-Comparison {
     }
     $changes = @(Get-RunChanges $current $Baseline | Sort-Object Change,ResourceType,ResourceName)
     $script:State.Baseline=$Baseline
+    [void]$script:State.ViewCache.Remove('Baseline comparison')
     $script:State.CompareRows=$changes
     Select-View 'Baseline comparison'
     Write-Log SUCCESS ('Compared snapshots. Difference or review rows: {0}.' -f $changes.Count)
@@ -606,8 +993,56 @@ function Show-CollectorChoice {
     return [string]($list.SelectedIndex+1)
 }
 
+function Update-CollectorMilestone {
+    param([hashtable]$Channel, [string]$Message)
+
+    # The collector already emits these milestones on the information stream.
+    # Each stage has equal weight. A type announcement starts that type, so
+    # only preceding types count as processed. Graph paging has no known ETA.
+    $completed = 0.0
+    switch -Exact ($Message) {
+        'Microsoft Graph connection' { $caption = 'Connecting to Microsoft Graph' }
+        'Object selection' { $completed = 1; $caption = 'Finding the search target' }
+        'Resolved object' { $completed = 1; $caption = 'Reading the selected target' }
+        'Resolving assignment groups' { $completed = 1; $caption = 'Resolving group memberships' }
+        'Searching Intune assignments' { $completed = 2; $caption = 'Collecting Intune resource inventories' }
+        'Retrieving assignment filters...' { $completed = 4; $caption = 'Retrieving assignment filters' }
+        'Evaluating assignment filter rules against the searched device...' { $completed = 4; $caption = 'Evaluating device filters' }
+        'Resolving assignment target groups...' { $completed = 4; $caption = 'Resolving assignment targets' }
+        'Building the cleanup report...' { $completed = 4; $caption = 'Building cleanup findings' }
+        'Retrieving enrollment profiles...' { $completed = 5; $caption = 'Collecting enrollment profiles and preparing exports' }
+        'Results' { $completed = 6; $caption = 'CSV exports ready. Generating the report' }
+        default {
+            if ($Message -notmatch '^\[(?<index>[1-9]\d{0,6})/(?<total>[1-9]\d{0,6})\] Processing (?<type>[^\r\n]+): \d+ resource\(s\)\.\.\.$') { return }
+            $index = [int]$Matches['index']
+            $total = [int]$Matches['total']
+            if ($index -gt $total) { return }
+            $completed = 3 + (($index - 1.0) / $total)
+            $caption = 'Processing assignments for type {0} of {1}: {2}' -f $index,$total,$Matches['type']
+        }
+    }
+    $percent = [int][Math]::Floor(100.0 * $completed / 8)
+    if ($percent -ge $Channel.Current.Percent) {
+        # Replace one immutable snapshot so percent and caption are read together.
+        $Channel.Current = [pscustomobject]@{ Percent = $percent; Caption = $caption }
+    }
+}
+
+function Show-LookupProgress {
+    param([int]$Percent, [string]$Caption, [switch]$Failed)
+    $script:UI.ProgressArea.Visibility = 'Visible'
+    $script:UI.ReportProgress.Value = $Percent
+    $script:UI.ProgressPercent.Text = '{0}%' -f $Percent
+    $script:UI.ProgressCaption.Text = $Caption
+    if ($Failed) {
+        $script:UI.ReportProgress.Foreground = [Windows.Media.Brushes]::Firebrick
+    } else {
+        $script:UI.ReportProgress.Foreground = [Windows.Media.Brushes]::Teal
+    }
+}
+
 $script:Collect = {
-    param($File,$Kind,$Search,$Destination)
+    param($File,$Kind,$Search,$Destination,$ProgressChannel)
     $ErrorActionPreference='Stop'
     # Only the collector's numbered selection prompt can occur when object
     # type and search value are provided. Expose its actual candidates in WPF.
@@ -619,9 +1054,18 @@ $script:Collect = {
         throw 'The collector requested unexpected console input. Check the collector version.'
     }
     [void](Install-ExplorerDependency 'Microsoft.Graph.Authentication')
-    $output = & $File -ObjectType $Kind -SearchValue $Search -ExportFolder $Destination -SkipGridView -PassThru
+    $output = & $File -ObjectType $Kind -SearchValue $Search -ExportFolder $Destination -SkipGridView -PassThru 6>&1 | ForEach-Object {
+        if ($_ -is [Management.Automation.InformationRecord]) {
+            if ($_.Tags -contains 'PSHOST') {
+                Update-CollectorMilestone $ProgressChannel ([string]$_.MessageData.Message)
+            }
+        } else {
+            $_
+        }
+    }
     $result = @($output | Where-Object { $_.PSObject.Properties['AssignmentExport'] })
     if ($result.Count -ne 1 -or -not [IO.File]::Exists($result[0].AssignmentExport)) { throw 'The collector did not return a completed assignment export.' }
+    $ProgressChannel.Current = [pscustomobject]@{ Percent = 87; Caption = 'Opening the generated report' }
     return [string]$result[0].AssignmentExport
 }
 
@@ -631,9 +1075,11 @@ function Close-Worker {
     $script:State.Worker=$null
     $script:State.Space=$null
     $script:State.Pending=$null
+    $script:State.Progress=$null
     $script:State.Busy=$false
     $script:UI.Start.IsEnabled=-not $DryRun
     $script:UI.Open.IsEnabled=$true
+    Set-ExportAvailability
 }
 
 function Start-Lookup {
@@ -642,8 +1088,8 @@ function Start-Lookup {
     if (-not $script:Engine -or -not [IO.File]::Exists($script:Engine)) {
         throw 'Place the collector beside the launcher or supply its path using -CollectorPath.'
     }
-    $kind=[string]$script:UI.Kind.SelectedItem
     $value=$script:UI.Search.Text.Trim()
+    $kind=[string]$script:UI.Kind.SelectedItem
     $cmd=Get-Command -Name $script:Engine -CommandType ExternalScript -ErrorAction Stop
     foreach ($p in @('ObjectType','SearchValue','ExportFolder','SkipGridView','PassThru')) {
         if (-not $cmd.Parameters.ContainsKey($p)) { throw "The selected collector does not implement -$p." }
@@ -651,10 +1097,13 @@ function Start-Lookup {
     $destination=[IO.Path]::Combine($script:ExportRoot,('Run_'+[datetime]::Now.ToString('yyyyMMdd_HHmmss')+'_'+[guid]::NewGuid().ToString('N').Substring(0,8)))
     Assert-SafeWritePath $destination
     $initial=[Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
-    foreach ($helper in @('Install-ExplorerDependency','Show-CollectorChoice')) {
+    foreach ($helper in @('Install-ExplorerDependency','Show-CollectorChoice','Update-CollectorMilestone')) {
         $definition=(Get-Command $helper -CommandType Function).Definition
         $initial.Commands.Add([Management.Automation.Runspaces.SessionStateFunctionEntry]::new($helper,$definition))
     }
+    $initialProgress = [pscustomobject]@{ Percent = 0; Caption = 'Preparing the report and checking dependencies' }
+    $script:State.Progress = [hashtable]::Synchronized(@{ Current = $initialProgress })
+    Show-LookupProgress $initialProgress.Percent $initialProgress.Caption
     $script:State.Busy=$true
     try {
         $space=[RunspaceFactory]::CreateRunspace($initial)
@@ -665,18 +1114,31 @@ function Start-Lookup {
         $worker=[PowerShell]::Create()
         $script:State.Worker=$worker
         $worker.Runspace=$space
-        [void]$worker.AddScript($script:Collect.ToString()).AddArgument($script:Engine).AddArgument($kind).AddArgument($value).AddArgument($destination)
+        [void]$worker.AddScript($script:Collect.ToString()).AddArgument($script:Engine).AddArgument($kind).AddArgument($value).AddArgument($destination).AddArgument($script:State.Progress)
         $script:State.Pending=$worker.BeginInvoke()
+        $script:State.OpeningLiveReport=$false
         $script:UI.Start.IsEnabled=$false
         $script:UI.Open.IsEnabled=$false
-        $script:UI.Status.Text='Collecting. Complete the Graph sign-in or object selection dialog if prompted.'
-        Write-Log INFO 'Live lookup started in a background STA runspace.'
+        Set-ExportAvailability
+        $script:UI.Status.Text="$kind lookup in progress. Complete the Graph sign-in or object selection dialog if prompted."
+        Write-Log INFO "$kind lookup started in a background STA runspace."
         $script:Timer.Start()
-    } catch { Close-Worker; throw }
+    } catch {
+        Show-LookupProgress 0 'Report could not start' -Failed
+        Close-Worker
+        throw
+    }
 }
 
 function Complete-Lookup {
-    if (-not $script:State.Pending -or -not $script:State.Pending.IsCompleted) { return }
+    if (-not $script:State.Pending) { return }
+    $snapshot = $script:State.Progress.Current
+    if ($script:UI.ProgressCaption.Text -ne $snapshot.Caption -or $script:UI.ReportProgress.Value -ne $snapshot.Percent) {
+        Show-LookupProgress $snapshot.Percent $snapshot.Caption
+        # Give WPF a render pass before loading a potentially large export.
+        if ($snapshot.Percent -eq 87) { return }
+    }
+    if (-not $script:State.Pending.IsCompleted) { return }
     $script:Timer.Stop()
     try {
         $files=@($script:State.Worker.EndInvoke($script:State.Pending))
@@ -687,10 +1149,19 @@ function Complete-Lookup {
             $run.Warnings += @($collectionWarnings | ForEach-Object { $_.Message })
             $run.Coverage += ' Collector warnings: '+$collectionWarnings.Count+'.'
         }
-        Show-Run $run
+        Show-Run $run -Live
         $script:UI.Status.Text='Collection complete. Exports: '+[IO.Path]::GetDirectoryName($run.File)
         Write-Log SUCCESS 'Live lookup completed.'
+    } catch {
+        $last = $script:State.Progress.Current
+        Show-LookupProgress $last.Percent ('Report stopped while: '+$last.Caption) -Failed
+        Write-Log WARNING ('Report stopped at {0}%.' -f $last.Percent)
+        if ($_.Exception -is [Management.Automation.MethodInvocationException] -and $_.Exception.InnerException) {
+            throw $_.Exception.InnerException
+        }
+        throw
     } finally { Close-Worker }
+    Show-RunReceipt $run
 }
 
 $layout = @'
@@ -704,19 +1175,31 @@ $layout = @'
  </Window.Resources>
  <DockPanel>
   <Border DockPanel.Dock="Top" Background="#162F3C" Padding="16,10">
-   <DockPanel><Button x:Name="Open" DockPanel.Dock="Right" Content="Open saved run..."/>
+   <DockPanel><Button x:Name="Export" DockPanel.Dock="Right" Content="Export reports..." IsEnabled="False"/>
+    <Button x:Name="Open" DockPanel.Dock="Right" Content="Open saved run..."/>
     <StackPanel><TextBlock Foreground="White" FontSize="21" FontWeight="SemiBold" Text="Assignment Explorer"/>
     <TextBlock Foreground="#BCDBDC" Text="Microsoft Intune"/></StackPanel>
    </DockPanel>
   </Border>
   <Border DockPanel.Dock="Top" Background="White" Padding="12,8">
    <DockPanel><Button x:Name="Start" DockPanel.Dock="Right" Content="Run lookup"/>
-    <ComboBox x:Name="Kind" DockPanel.Dock="Left" Width="96" Margin="4" VerticalContentAlignment="Center" AutomationProperties.Name="Search object type"/>
+    <ComboBox x:Name="Kind" DockPanel.Dock="Left" Width="96" Margin="4" VerticalContentAlignment="Center" ToolTip="Select the type of object to look up." AutomationProperties.Name="Search object type"/>
     <TextBox x:Name="Search" Margin="4" VerticalContentAlignment="Center" ToolTip="Device or group name, UPN, or object ID" AutomationProperties.Name="Search value"/>
    </DockPanel>
   </Border>
   <Border DockPanel.Dock="Bottom" Background="#E5EDEF" Padding="12,7">
-   <TextBlock x:Name="Status" TextWrapping="Wrap" Text="Run a lookup or open the IntuneAssignments CSV from a saved run."/>
+   <StackPanel>
+    <Grid x:Name="ProgressArea" Visibility="Collapsed" Margin="0,1,0,6">
+     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+     <TextBlock x:Name="ProgressCaption" TextWrapping="Wrap" Foreground="#163E4C" FontWeight="SemiBold"/>
+     <TextBlock x:Name="ProgressPercent" Grid.Column="1" Margin="10,0,0,0" FontWeight="SemiBold"/>
+     <ProgressBar x:Name="ReportProgress" Grid.Row="1" Grid.ColumnSpan="2" Height="9" Minimum="0" Maximum="100"
+       Margin="0,4,0,0" Foreground="Teal" Background="#D2E0E2" AutomationProperties.Name="Report generation progress"
+       ToolTip="Progress through eight report stages. Graph paging and retries can extend a stage."/>
+    </Grid>
+    <TextBlock x:Name="Status" TextWrapping="Wrap" Text="Run a lookup or open the IntuneAssignments CSV from a saved run."/>
+   </StackPanel>
   </Border>
   <Border DockPanel.Dock="Left" Width="182" Background="#203D49" Padding="8,16">
    <DockPanel><TextBlock DockPanel.Dock="Top" Foreground="#C3DCDF" FontWeight="SemiBold" Text="REPORTS" Margin="7,0,0,12"/>
@@ -753,16 +1236,142 @@ $layout = @'
 </Window>
 '@
 
+function Wait-SelfTestView {
+    # The offline self-test does not run a window dispatcher loop.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($script:State.ViewJob) {
+        if ($clock.Elapsed.TotalSeconds -gt 60) { throw 'Self-test timed out while preparing a report.' }
+        [Threading.Thread]::Sleep(10)
+        Complete-ReportViewLoad
+    }
+}
+
+function Test-ReportExport {
+    # The in-memory checks also run in dry-run mode.
+    $table = [Data.DataTable]::new()
+    [void]$table.Columns.Add('Name',[string])
+    [void]$table.Columns.Add('Details',[string])
+    [void]$table.Columns.Add('__ExplorerRow',[int])
+    [void]$table.Rows.Add([object[]]@('Beta','second',0))
+    [void]$table.Rows.Add([object[]]@('Alpha',"quote `" and comma,`r`nnext",1))
+    $plan = @{ Format='Csv'; Table=$table; Columns=@('Details','Name'); Sort='Name ASC'; Files=@(); OriginalWriteTime=$null }
+    $memory = [IO.MemoryStream]::new()
+    try {
+        Write-ExportContent $plan $memory
+        $text = [Text.Encoding]::UTF8.GetString($memory.ToArray()).TrimStart([char]0xFEFF)
+        $expected = @('"Details","Name"','"quote "" and comma,','next","Alpha"','"second","Beta"','') -join [Environment]::NewLine
+        if ($text -cne $expected) { throw 'Self-test failed: CSV columns, sort order, or escaping.' }
+    } finally { $memory.Dispose() }
+
+    $sample = New-Run 'Device' 'Example' '20261130_094200' ''
+    $sample.Files['Assignments']='Assignments.csv'
+    $sample.Files['Endpoint status']='Endpoints.csv'
+    $sample.Html='Report.html'
+    if ((@(Get-RunExportFiles $sample) -join '|') -ne 'Assignments.csv|Endpoints.csv|Report.html') {
+        throw 'Self-test failed: run file list.'
+    }
+    if ($DryRun) { return }
+
+    $dir = [IO.Path]::Combine([IO.Path]::GetTempPath(),('IntuneExportTest_' + [guid]::NewGuid().ToString('N')))
+    Assert-SafeWritePath $dir
+    [void][IO.Directory]::CreateDirectory($dir)
+    $csv = [IO.Path]::Combine($dir,'Example.csv')
+    $zip = [IO.Path]::Combine($dir,'Run.zip')
+    try {
+        $plan.Path = $csv
+        [void](Save-ReportExport $plan)
+        $collision = $false
+        try { [void](Save-ReportExport $plan) } catch { $collision = $true }
+        if (-not $collision -or [IO.File]::ReadAllText($csv) -cne $expected) { throw 'Self-test failed: CSV write or collision handling.' }
+        $plan = @{ Format='Zip'; Files=@($csv); Path=$zip; OriginalWriteTime=$null }
+        [void](Save-ReportExport $plan)
+        $inputStream = [IO.File]::OpenRead($zip)
+        try {
+            $archive = [IO.Compression.ZipArchive]::new($inputStream,[IO.Compression.ZipArchiveMode]::Read,$true)
+            try {
+                $entry = $archive.GetEntry('Example.csv')
+                if ($archive.Entries.Count -ne 1 -or -not $entry) { throw 'Self-test failed: ZIP entry name.' }
+                $reader = [IO.StreamReader]::new($entry.Open(),[Text.Encoding]::UTF8,$true)
+                try {
+                    if ($reader.ReadToEnd() -cne $expected) { throw 'Self-test failed: ZIP file contents.' }
+                } finally { $reader.Dispose() }
+            } finally { $archive.Dispose() }
+        } finally { $inputStream.Dispose() }
+    } finally {
+        foreach ($file in @($csv,$zip)) {
+            Assert-SafeWritePath $file
+            if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) }
+        }
+        Assert-SafeWritePath $dir
+        [IO.Directory]::Delete($dir,$false)
+    }
+}
+
 function Invoke-ExplorerSelfTest {
+    Test-ReportExport
+    if (($script:UI.Kind.Items -join ',') -ne 'User,Group,Device' -or $script:UI.Kind.SelectedItem -ne 'User') {
+        throw 'Self-test failed: unexpected lookup types or initial selection.'
+    }
+    $channel = [hashtable]::Synchronized(@{ Current = [pscustomobject]@{ Percent = 0; Caption = '' } })
+    # Exercise the actual worker pipeline with an offline collector. Use this
+    # existing file as a stand-in for an export to avoid writing test data.
+    $testWorker = [PowerShell]::Create()
+    try {
+        $fixture = {
+            param($WorkerBody,$MilestoneBody,$SharedChannel,$ExistingFile)
+            function Install-ExplorerDependency { param($Name) }
+            function Test-ReportCollector {
+                param($ObjectType,$SearchValue,$ExportFolder,[switch]$SkipGridView,[switch]$PassThru)
+                Write-Host 'Object selection'
+                if ($SharedChannel.Current.Percent -ne 12) { throw 'Self-test failed: connection milestone did not reach the UI channel.' }
+                Write-Host '[2/4] Processing Mobile App: 0 resource(s)...'
+                if ($SharedChannel.Current.Percent -ne 40) { throw 'Self-test failed: live type count did not reach the UI channel.' }
+                Write-Warning 'Sample partial collection.'
+                [pscustomobject]@{ AssignmentExport = $ExistingFile }
+            }
+            Set-Item Function:\Update-CollectorMilestone ([scriptblock]::Create($MilestoneBody))
+            & ([scriptblock]::Create($WorkerBody)) 'Test-ReportCollector' 'Device' 'Demo' '' $SharedChannel
+        }
+        $definition = (Get-Command Update-CollectorMilestone -CommandType Function).Definition
+        [void]$testWorker.AddScript($fixture.ToString()).AddArgument($script:Collect.ToString()).AddArgument($definition).AddArgument($channel).AddArgument($PSCommandPath)
+        $testOutput = @($testWorker.Invoke())
+        if ($testWorker.HadErrors -or $testOutput.Count -ne 1 -or [string]$testOutput[0] -ne $PSCommandPath -or $testWorker.Streams.Warning.Count -ne 1 -or $channel.Current.Percent -ne 87) {
+            throw 'Self-test failed: the report worker failed to deliver progress, preserve warnings, or return the export.'
+        }
+    } finally { $testWorker.Dispose() }
+    $channel.Current = [pscustomobject]@{ Percent = 0; Caption = '' }
+    Update-CollectorMilestone $channel '[2/4] Processing Mobile App: 0 resource(s)...'
+    if ($channel.Current.Percent -ne 40 -or $channel.Current.Caption -notlike '*2 of 4*') { throw 'Self-test failed: resource-type progress.' }
+    Update-CollectorMilestone $channel 'Object selection'
+    Update-CollectorMilestone $channel '[9/4] Processing Mobile App: 4 resource(s)...'
+    if ($channel.Current.Percent -ne 40) { throw 'Self-test failed: stale or invalid progress.' }
+    Update-CollectorMilestone $channel 'Results'
+    Show-LookupProgress $channel.Current.Percent $channel.Current.Caption
+    if ($script:UI.ReportProgress.Value -ne 75 -or $script:UI.ProgressPercent.Text -ne '75%') { throw 'Self-test failed: progress display.' }
+    Show-LookupProgress 75 'Report stopped' -Failed
+    if ($script:UI.ReportProgress.Value -eq 100 -or $script:UI.ReportProgress.Foreground -ne [Windows.Media.Brushes]::Firebrick) { throw 'Self-test failed: failed report progress.' }
+    Show-LookupProgress 0 'Preparing a new report'
+    if ($script:UI.ReportProgress.Value -ne 0 -or $script:UI.ReportProgress.Foreground -ne [Windows.Media.Brushes]::Teal) { throw 'Self-test failed: progress reset.' }
     $current = New-DemoRun
     $previous = New-DemoRun -Baseline
     Show-Run $current
+    Wait-SelfTestView
+    $firstTable = $script:State.Table
+    Select-View 'Endpoint status'
+    Select-View 'Assignments'
+    if (-not [object]::ReferenceEquals($firstTable,$script:State.Table)) { throw 'Self-test failed: revisiting assignments rebuilt the grid.' }
+    Wait-SelfTestView
+    if ($script:State.ReportName -ne 'Assignments') { throw 'Self-test failed: a stale load replaced the selected report.' }
+    Select-View 'Endpoint status'
+    if ($script:State.ViewJob -or $script:State.Table.Rows.Count -ne 2) { throw 'Self-test failed: cached endpoint report.' }
+    Select-View 'Assignments'
     # Force WPF layout and binding even though no desktop window is opened.
     $script:Window.Measure([Windows.Size]::new(1280,780))
     $script:Window.Arrange([Windows.Rect]::new(0,0,1280,780))
     $script:Window.UpdateLayout()
     if ($script:UI.Grid.Items.Count -ne 3) { throw 'Self-test failed: the assignment grid did not load.' }
     Show-Comparison $previous
+    Wait-SelfTestView
     foreach ($kind in @('Added','Removed','Changed')) {
         $matching = @($script:State.CompareRows | Where-Object { $_.Change -eq $kind })
         if ($matching.Count -ne 1) { throw "Self-test failed: expected one $kind comparison row." }
@@ -777,8 +1386,26 @@ function Invoke-ExplorerSelfTest {
     Select-View 'Assignments'
     $script:UI.Filter.Text='Corporate users'
     Show-Grid
+    Wait-SelfTestView
     if ($script:State.Table.Rows.Count -ne 1 -or (Get-PickedRow).ResourceId -ne 'demo-office') { throw 'Self-test failed: filtered selection resolved to the wrong assignment.' }
-    if ($DryRun -and ($script:UI.Start.IsEnabled -or $script:UI.Copy.IsEnabled)) { throw 'Self-test failed: dry-run protections are inactive.' }
+    $script:UI.Filter.Text='demo-office'
+    Show-Grid
+    Wait-SelfTestView
+    if ($script:State.Table.Rows.Count -ne 1 -or (Get-PickedRow).ResourceName -ne 'Microsoft 365 Apps') { throw 'Self-test failed: search omitted a hidden column.' }
+    if ($DryRun -and ($script:UI.Start.IsEnabled -or $script:UI.Copy.IsEnabled -or $script:UI.Export.IsEnabled)) { throw 'Self-test failed: dry-run protections are inactive.' }
+    $script:UI.Filter.Clear()
+    Show-Grid
+    if ($script:State.ViewJob -or -not [object]::ReferenceEquals($firstTable,$script:State.Table)) { throw 'Self-test failed: clearing the filter did not reuse the full grid.' }
+    $current.HtmlSections['HTML | Sample']='<table><thead><tr><th>Example</th></tr></thead><tbody><tr><td>A &amp; B</td></tr></tbody></table>'
+    Select-View 'HTML | Sample'
+    Wait-SelfTestView
+    if ((Get-PickedRow).Example -ne 'A & B') { throw 'Self-test failed: background HTML section loading.' }
+    Select-View 'Assignments'
+    $script:UI.Filter.Text='old run search'
+    Show-Grid
+    Show-Run $previous
+    Wait-SelfTestView
+    if ([object]::ReferenceEquals($firstTable,$script:State.Table) -or $script:State.VisibleSource[-1].ResourceId -ne 'demo-legacy') { throw 'Self-test failed: a different run reused stale data.' }
     $empty=New-Run 'Device' 'DEMO-PILOT-007' '20261130_100000' ''
     if (@(Get-RunChanges $empty $current).Count -ne 3) { throw 'Self-test failed: empty current run comparison.' }
     $rejected=$false
@@ -790,27 +1417,8 @@ function Invoke-ExplorerSelfTest {
 
 function Show-SelectedView {
     if ($script:State.Loading -or $null -eq $script:UI.Views.SelectedItem) { return }
-    $name = [string]$script:UI.Views.SelectedItem
-    if ($name -eq 'HTML report') {
-        $run=$script:State.Run
-        if (-not $run.HtmlSections.Count) {
-            foreach ($section in @(Get-HtmlSections $run.Html)) {
-                $run.HtmlSections['HTML | '+$section.Title]=$section.Body
-            }
-        }
-        if (-not $run.HtmlSections.Count) { throw 'No supported report sections were found in the HTML export.' }
-        $script:State.Loading=$true
-        try {
-            foreach ($sectionName in @($run.HtmlSections.Keys | Sort-Object)) {
-                if (-not $script:UI.Views.Items.Contains($sectionName)) { [void]$script:UI.Views.Items.Add($sectionName) }
-            }
-        } finally { $script:State.Loading=$false }
-        $first=@($run.HtmlSections.Keys | Sort-Object)[0]
-        Select-View $first
-    } else {
-        $script:UI.Filter.Clear()
-        Show-Grid
-    }
+    $script:UI.Filter.Clear()
+    Show-Grid
 }
 
 try {
@@ -819,11 +1427,11 @@ try {
         throw 'Start this launcher with Windows PowerShell 5.1 powershell.exe -STA -File.'
     }
     Initialize-Log
-    Write-Log INFO 'Starting Intune Assignment Explorer 1.0.0.'
+    Write-Log INFO 'Starting Intune Assignment Explorer 1.0.5.'
     foreach ($command in @('Add-Type','Import-Csv','Get-Command','Where-Object','ForEach-Object','Sort-Object','Get-Module','Import-Module','Out-Null')) {
         if (-not (Get-Command $command -ErrorAction SilentlyContinue)) { throw "Required Windows PowerShell command unavailable: $command." }
     }
-    foreach ($dependency in @('WindowsBase','PresentationCore','PresentationFramework','System.Data')) {
+    foreach ($dependency in @('WindowsBase','PresentationCore','PresentationFramework','System.Data','System.IO.Compression')) {
         Add-Type -AssemblyName $dependency -ErrorAction Stop
     }
     $script:ExportRoot=Get-LocalPath $ExportFolder
@@ -840,19 +1448,48 @@ try {
     }
     $reader=[Xml.XmlNodeReader]::new([xml]$layout)
     try { $script:Window=[Windows.Markup.XamlReader]::Load($reader) } finally { $reader.Dispose() }
-    foreach ($name in @('Open','Start','Kind','Search','Status','Views','Title','Stamp','Context','Compare','Paths','Copy','Apply','Filter','Heading','Grid','Details','Count')) {
+    foreach ($name in @('Open','Export','Start','Kind','Search','Status','ProgressArea','ProgressCaption','ProgressPercent','ReportProgress','Views','Title','Stamp','Context','Compare','Paths','Copy','Apply','Filter','Heading','Grid','Details','Count')) {
         $script:UI[$name]=$script:Window.FindName($name)
         if ($null -eq $script:UI[$name]) { throw "Window control unavailable: $name." }
     }
-    foreach ($kind in @('Device','User','Group')) { [void]$script:UI.Kind.Items.Add($kind) }
+    foreach ($kind in @('User','Group','Device')) { [void]$script:UI.Kind.Items.Add($kind) }
     $script:UI.Kind.SelectedIndex=0
     $script:UI.Start.IsEnabled=-not $DryRun
+    $script:ViewTimer=[Windows.Threading.DispatcherTimer]::new()
+    $script:ViewTimer.Interval=[timespan]::FromMilliseconds(60)
+    $script:ViewTimer.Add_Tick({Invoke-UiAction {Complete-ReportViewLoad}})
+    $script:ExportTimer=[Windows.Threading.DispatcherTimer]::new()
+    $script:ExportTimer.Interval=[timespan]::FromMilliseconds(200)
+    $script:ExportTimer.Add_Tick({Invoke-UiAction {Complete-ManualExport}})
+    $menu = [Windows.Controls.ContextMenu]::new()
+    $csvItem = [Windows.Controls.MenuItem]::new()
+    $csvItem.Header = 'Current view as CSV...'
+    $csvItem.Add_Click({Invoke-UiAction {Start-ManualExport 'Csv'}})
+    $zipItem = [Windows.Controls.MenuItem]::new()
+    $zipItem.Header = 'All original run files as ZIP...'
+    $zipItem.Add_Click({Invoke-UiAction {Start-ManualExport 'Zip'}})
+    [void]$menu.Items.Add($csvItem)
+    [void]$menu.Items.Add($zipItem)
+    $menu.Add_Opened({
+        $csvItem.IsEnabled = $null -ne $script:State.Table -and $script:State.Table.Columns.Count -gt 1
+        $zipItem.IsEnabled = $script:State.Run -and $script:State.Run.Files.Count -gt 0
+    })
+    $script:UI.Export.ContextMenu = $menu
+    $script:UI.Export.Add_Click({
+        $script:UI.Export.ContextMenu.PlacementTarget = $script:UI.Export
+        $script:UI.Export.ContextMenu.Placement = 'Bottom'
+        $script:UI.Export.ContextMenu.IsOpen = $true
+    })
     $script:Timer=[Windows.Threading.DispatcherTimer]::new()
     $script:Timer.Interval=[timespan]::FromMilliseconds(400)
     $script:Timer.Add_Tick({Invoke-UiAction {Complete-Lookup}})
     $script:UI.Open.Add_Click({Invoke-UiAction {
         $path=Choose-Csv 'Open the assignment export for the current run'
-        if ($path) { Show-Run (Read-Run $path); $script:UI.Status.Text='Opened '+$path }
+        if ($path) {
+            Show-Run (Read-Run $path)
+            $script:UI.ProgressArea.Visibility='Collapsed'
+            $script:UI.Status.Text='Opened '+$path
+        }
     }})
     $script:UI.Start.Add_Click({Invoke-UiAction {Start-Lookup}})
     $script:UI.Search.Add_KeyDown({param($sender,$eventArgs)
@@ -869,6 +1506,7 @@ try {
     $script:UI.Paths.Add_Click({Invoke-UiAction {
         $row=Get-PickedRow
         if ($row) {
+            [void]$script:State.ViewCache.Remove('Assignment paths')
             $script:State.PathRows=@(Get-ResourcePaths $script:State.Run $row)
             Select-View 'Assignment paths'
             Write-Log VERBOSE ('Displayed {0} resource paths.' -f $script:State.PathRows.Count)
@@ -893,7 +1531,10 @@ try {
         if ($eventArgs.Key -eq 'Return') { $eventArgs.Handled=$true; Invoke-UiAction {Show-Grid} }
     })
     $script:Window.Add_Closing({param($sender,$eventArgs)
-        if ($script:State.Busy) {
+        if ($script:State.ExportJob) {
+            $eventArgs.Cancel=$true
+            $script:UI.Status.Text='Saving the export. You can close the window when the file has been written.'
+        } elseif ($script:State.Busy) {
             $eventArgs.Cancel=$true
             $script:UI.Status.Text='A lookup is in progress. Complete or cancel its sign-in or selection dialog, then close the window.'
         }
@@ -905,12 +1546,15 @@ try {
         $script:UI.Status.Text='Sample run. Select Compare baseline to see added, removed, and changed assignments.'
     }
     if ($DryRun) {
-        $script:UI.Status.Text='Dry run. Offline viewing and comparison are available. Live collection and clipboard writes are disabled.'
+        $script:UI.Status.Text='Dry run. Offline viewing and comparison are available. Live collection, export writes, and clipboard writes are disabled.'
         Write-Log INFO 'Dry run enabled.'
     }
     if ($SelfTest) {
+        foreach ($command in @('Set-Item','Write-Host','Write-Warning')) {
+            if (-not (Get-Command $command -ErrorAction SilentlyContinue)) { throw "Required self-test command unavailable: $command." }
+        }
         Invoke-ExplorerSelfTest
-        [Console]::WriteLine('PASS: offline UI, comparison, assignment paths, summary, and expected errors.')
+        [Console]::WriteLine('PASS: offline UI, report exports, cached and asynchronous navigation, report progress, comparison, assignment paths, summary, and expected errors.')
         Write-Log SUCCESS 'Offline self-test passed.'
     } else {
         [void]$script:Window.ShowDialog()
@@ -921,6 +1565,14 @@ try {
     Write-Log ERROR ('Explorer startup or execution failed ({0}).' -f $_.Exception.GetType().Name)
     [Console]::Error.WriteLine($_.Exception.Message)
 } finally {
+    if ($script:ExportTimer) { $script:ExportTimer.Stop() }
+    if ($script:State.ExportJob) { $script:State.ExportJob.Pipeline.Dispose() }
+    if ($script:ViewTimer) { $script:ViewTimer.Stop() }
+    if ($script:State.ViewJob) {
+        # Cancel only our own outstanding offline read when closing the window.
+        try { $script:State.ViewJob.Pipeline.Stop() } finally { $script:State.ViewJob.Pipeline.Dispose() }
+    }
+    if ($script:State.ViewSpace) { $script:State.ViewSpace.Dispose() }
     if ($script:Timer) { $script:Timer.Stop() }
     if ($script:State.Worker -and -not $script:State.Busy) { Close-Worker }
     if ($script:LogWriter) { $script:LogWriter.Dispose() }
